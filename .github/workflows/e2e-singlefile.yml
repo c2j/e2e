@@ -57,7 +57,7 @@ jobs:
           - name: linux-x64
             runner: ubuntu-24.04
             target_arch: x64
-            elf_machine: x86-64
+            elf_machine: X86-64
           - name: linux-arm64
             runner: ubuntu-24.04-arm
             target_arch: arm64
@@ -155,11 +155,14 @@ jobs:
           cold=$(run_packaged cold)
           warm=$(run_packaged warm)
           cat cold.json
-          grep -q '"status": "passed"' cold.json
-          grep -q '"status": "passed"' warm.json
+          # A suite that collected nothing would still report a pass, so the counts
+          # from the run report are the assertion, not the status word.
+          for phase in cold warm; do
+            jq -e '.status == "passed" and .exitCode == 0 and .executed >= 1 and .passed == .executed and .failed == 0' "$phase.json" > /dev/null
+          done
           {
-            printf -- '- cold: %s s (unpack and run) · warm: %s s\n' "$cold" "$warm"
-            printf -- '- model tokens: %s\n' "$(sed -n 's/.*"modelTokens": *\([0-9]*\).*/\1/p' cold.json)"
+            printf -- '- cases: %s executed, %s passed · cold %s s (unpacking included) · warm %s s\n' "$(jq -r .executed cold.json)" "$(jq -r .passed cold.json)" "$cold" "$warm"
+            printf -- '- model tokens: %s\n' "$(jq -r .modelTokens cold.json)"
             printf -- '- unpacked runtime: %s\n' "$(du -sh "$EVOQA_HOME" | cut -f1)"
             printf -- '- artifact: %s bytes\n' "$(wc -c < "$ARTIFACT" | tr -d ' ')"
           } >> "$GITHUB_STEP_SUMMARY"

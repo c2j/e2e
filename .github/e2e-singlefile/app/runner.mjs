@@ -33,6 +33,7 @@ const result = await run({
 });
 
 const report = result.report?.run ?? {};
+const summary = report.summary ?? {};
 process.stdout.write(`${JSON.stringify({
   runtime: `node ${process.version}`,
   binary: process.execPath,
@@ -40,6 +41,10 @@ process.stdout.write(`${JSON.stringify({
   status: result.status,
   exitCode: result.exitCode,
   reportRunStatus: report.status,
+  discovered: summary.discovered,
+  executed: summary.executed,
+  passed: summary.passed,
+  failed: summary.failed,
   modelTokens: report.usage?.modelTokens,
 }, null, 1)}\n`);
 server?.close();

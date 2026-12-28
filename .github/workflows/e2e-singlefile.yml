@@ -1,0 +1,180 @@
+name: e2e-singlefile
+
+# Builds the offline single-file runner defined in `.github/e2e-singlefile/`, then
+# proves three things about the artifact: it carries the architecture it claims,
+# every native addon in it belongs to that architecture, and it runs a case end to
+# end in an environment with no registry, no repository and no Node on PATH.
+#
+# Dispatch builds whatever versions the inputs name. A `runner-v*` tag builds what
+# the script defaults to, so the tag itself is the release marker for the artifact.
+# The job consumes no workspace build, so it gates nothing and needs no
+# `.github/filters.yml` rule, and it must never spend model calls, so the suite runs
+# with `cache: read-only` and no provider key is set.
+#
+# Each architecture is packaged on a runner of that architecture. npm selects the
+# platform bindings of optional dependencies from the machine it runs on and drops
+# the ones an `--os`/`--cpu` override points at, so a cross build yields a payload
+# whose `oxc-parser` and `@napi-rs` addons are missing; the builder refuses that
+# rather than shipping it. Without an arm64 runner, run the same build inside
+# `docker run --platform linux/arm64` so the installer sees arm64 natively.
+
+on:
+  push:
+    tags:
+      - runner-v*
+  workflow_dispatch:
+    inputs:
+      e2e-version:
+        description: Version of the `e2e` package to embed
+        default: 0.27.0-nightly-20261226030550
+      web-version:
+        description: Version of `@e2e-dev/web` to embed (npm `latest` still ships playwright-core)
+        default: 0.18.0-nightly-20261226030550
+      node-version:
+        description: Node.js version embedded in the payload
+        default: 24.21.0
+      bundle-browsers:
+        description: Pack Chrome for Testing into the single file too
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-singlefile-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            runner: ubuntu-24.04
+            target_arch: x64
+            elf_machine: x86-64
+          - name: linux-arm64
+            runner: ubuntu-24.04-arm
+            target_arch: arm64
+            elf_machine: AArch64
+    env:
+      TARGET_OS: linux
+      TARGET_ARCH: ${{ matrix.target_arch }}
+      E2E_VERSION: ${{ inputs.e2e-version }}
+      WEB_VERSION: ${{ inputs.web-version }}
+      NODE_VERSION: ${{ inputs.node-version }}
+      ARTIFACT: dist/${{ matrix.name }}/evoqa-e2e-runner
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0
+
+      # Only the builder needs Node: the artifact carries its own, and the smoke run
+      # starts from `env -i` so nothing from this setup reaches it.
+      - uses: ./.github/actions/node
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      # Chrome for Testing is fetched per architecture, and the runner's cache is the
+      # only place the artifact looks when `bundle-browsers` is off.
+      - name: Chrome for Testing
+        uses: ./.github/actions/chromium
+
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ '${{ inputs.bundle-browsers }}' == 'true' ]]; then
+            export BROWSERS_DIR="$HOME/.cache/e2e/browsers"
+          fi
+          sh .github/e2e-singlefile/build-singlefile-runner.sh "$ARTIFACT"
+
+      # Reading the payload back is the only way to know the file matches its name:
+      # a wrong `node` binary and a host-arch addon both install and package cleanly.
+      - name: Check the packaged platform
+        shell: bash
+        run: |
+          set -euo pipefail
+          offset=$(grep -am1 '^OFFSET=' "$ARTIFACT" | tr -dc '0-9')
+          unpack=$(mktemp -d)
+          tail -c +"$((10#$offset))" "$ARTIFACT" | tar xz -C "$unpack" node node_modules
+          node_machine=$(readelf -h "$unpack/node" | sed -n 's/^ *Machine: *//p')
+          node_glibc=$(objdump -T "$unpack/node" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -V | tail -1)
+          addons=$(find "$unpack/node_modules" -name '*.node')
+          # The engine installs the browser it pins, and that manifest comes from the
+          # repository, so a drifted `web-version` leaves the run downloading from the
+          # internet rather than using what is already on the machine.
+          manifest=$(find "$unpack/node_modules" -path '*@e2e-dev/web/browsers.json' -print -quit)
+          pin_payload=$(node -p "require('$manifest').chromium.version" 2>/dev/null || echo unknown)
+          pin_repo=$(node -p "require('./packages/web/browsers.json').chromium.version")
+          {
+            printf '## %s\n\n' '${{ matrix.name }}'
+            printf -- '- node: %s · needs glibc %s\n' "$node_machine" "$node_glibc"
+            printf -- '- native addons: %s\n' "$(grep -c . <<< "$addons")"
+            printf -- '- chromium: payload %s · repo %s\n' "$pin_payload" "$pin_repo"
+          } >> "$GITHUB_STEP_SUMMARY"
+          [[ "$node_machine" == *'${{ matrix.elf_machine }}'* ]] || {
+            echo "::error::${{ matrix.name }} packages a $node_machine node"
+            exit 1
+          }
+          [[ -n "$addons" ]] || { echo "::error::the payload has no native addon"; exit 1; }
+          if [[ "$pin_payload" != "$pin_repo" ]]; then
+            echo "::warning::the engine pins chromium $pin_payload but only $pin_repo is installed here"
+          fi
+          while IFS= read -r addon; do
+            addon_machine=$(readelf -h "$addon" | sed -n 's/^ *Machine: *//p')
+            [[ "$addon_machine" == *'${{ matrix.elf_machine }}'* ]] || {
+              echo "::error::$addon is $addon_machine, not ${{ matrix.elf_machine }}"
+              exit 1
+            }
+            printf -- '  - %s\n' "${addon#"$unpack"/node_modules/}" >> "$GITHUB_STEP_SUMMARY"
+          done <<< "$addons"
+          rm -rf -- "$unpack"
+
+      # The delivery condition: an intranet machine with the file and nothing else.
+      # The runtime unpacks once under `EVOQA_HOME`, so both timings are reported.
+      - name: Run the packaged runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          export EVOQA_HOME="$RUNNER_TEMP/evoqa"
+          export E2E_BROWSERS_PATH="$HOME/.cache/e2e/browsers"
+          run_packaged() {
+            local phase=$1 start
+            start=$(date +%s%3N)
+            # Nothing but HOME, the browser path and this file reach the process: no
+            # node or npm on PATH, no repository, no registry, no provider key.
+            env -i HOME="$HOME" PATH=/usr/bin:/bin TMPDIR="$RUNNER_TEMP" \
+              EVOQA_HOME="$EVOQA_HOME" E2E_BROWSERS_PATH="$E2E_BROWSERS_PATH" \
+              "./$ARTIFACT" > "$phase.json"
+            awk -v n="$start" -v m="$(date +%s%3N)" 'BEGIN { printf "%.1f", (m - n) / 1000 }'
+          }
+          cold=$(run_packaged cold)
+          warm=$(run_packaged warm)
+          cat cold.json
+          grep -q '"status": "passed"' cold.json
+          grep -q '"status": "passed"' warm.json
+          {
+            printf -- '- cold: %s s (unpack and run) · warm: %s s\n' "$cold" "$warm"
+            printf -- '- model tokens: %s\n' "$(sed -n 's/.*"modelTokens": *\([0-9]*\).*/\1/p' cold.json)"
+            printf -- '- unpacked runtime: %s\n' "$(du -sh "$EVOQA_HOME" | cut -f1)"
+            printf -- '- artifact: %s bytes\n' "$(wc -c < "$ARTIFACT" | tr -d ' ')"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum "$ARTIFACT" | tee "${ARTIFACT}.sha256"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v5.0.0
+        with:
+          name: evoqa-e2e-runner-${{ matrix.name }}${{ github.ref_type == 'tag' && format('-{0}', github.ref_name) || '' }}
+          path: |
+            ${{ env.ARTIFACT }}
+            ${{ env.ARTIFACT }}.sha256
+          if-no-files-found: error
+          retention-days: 14

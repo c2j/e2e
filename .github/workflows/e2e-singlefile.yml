@@ -5,8 +5,9 @@ name: e2e-singlefile
 # every native addon in it belongs to that architecture, and it runs a case end to
 # end in an environment with no registry, no repository and no Node on PATH.
 #
-# Dispatch builds whatever versions the inputs name. A `runner-v*` tag builds what
-# the script defaults to, so the tag itself is the release marker for the artifact.
+# Dispatch builds whatever versions the inputs name and uploads nothing else. A
+# `runner-v*` tag builds what the script defaults to and attaches the files to a
+# Release for that tag, so the tag is both the version marker and the download page.
 # The job consumes no workspace build, so it gates nothing and needs no
 # `.github/filters.yml` rule, and it must never spend model calls, so the suite runs
 # with `cache: read-only` and no provider key is set.
@@ -65,10 +66,13 @@ jobs:
     env:
       TARGET_OS: linux
       TARGET_ARCH: ${{ matrix.target_arch }}
+      LEG: ${{ matrix.name }}
+      ELF_MACHINE: ${{ matrix.elf_machine }}
       E2E_VERSION: ${{ inputs.e2e-version }}
       WEB_VERSION: ${{ inputs.web-version }}
       NODE_VERSION: ${{ inputs.node-version }}
-      ARTIFACT: dist/${{ matrix.name }}/evoqa-e2e-runner
+      BUNDLE_BROWSERS: ${{ inputs.bundle-browsers }}
+      ARTIFACT: dist/evoqa-e2e-runner-${{ matrix.name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0
 
@@ -87,10 +91,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ '${{ inputs.bundle-browsers }}' == 'true' ]]; then
+          if [[ "$BUNDLE_BROWSERS" == 'true' ]]; then
             export BROWSERS_DIR="$HOME/.cache/e2e/browsers"
           fi
-          sh .github/e2e-singlefile/build-singlefile-runner.sh "$ARTIFACT"
+          # The fingerprint line becomes the release notes, so it is kept beside the file.
+          sh .github/e2e-singlefile/build-singlefile-runner.sh "$ARTIFACT" | tee "$ARTIFACT.manifest"
 
       # Reading the payload back is the only way to know the file matches its name:
       # a wrong `node` binary and a host-arch addon both install and package cleanly.
@@ -110,14 +115,17 @@ jobs:
           manifest=$(find "$unpack/node_modules" -path '*@e2e-dev/web/browsers.json' -print -quit)
           pin_payload=$(node -p "require('$manifest').chromium.version" 2>/dev/null || echo unknown)
           pin_repo=$(node -p "require('./packages/web/browsers.json').chromium.version")
-          {
-            printf '## %s\n\n' '${{ matrix.name }}'
+          facts=$(
             printf -- '- node: %s · needs glibc %s\n' "$node_machine" "$node_glibc"
             printf -- '- native addons: %s\n' "$(grep -c . <<< "$addons")"
             printf -- '- chromium: payload %s · repo %s\n' "$pin_payload" "$pin_repo"
+          )
+          {
+            printf '## %s\n\n%s\n' "$LEG" "$facts"
           } >> "$GITHUB_STEP_SUMMARY"
-          [[ "$node_machine" == *'${{ matrix.elf_machine }}'* ]] || {
-            echo "::error::${{ matrix.name }} packages a $node_machine node"
+          printf '%s\n' "$facts" >> "$ARTIFACT.manifest"
+          [[ "$node_machine" == *"$ELF_MACHINE"* ]] || {
+            echo "::error::$LEG packages a $node_machine node, expected $ELF_MACHINE"
             exit 1
           }
           [[ -n "$addons" ]] || { echo "::error::the payload has no native addon"; exit 1; }
@@ -126,8 +134,8 @@ jobs:
           fi
           while IFS= read -r addon; do
             addon_machine=$(readelf -h "$addon" | sed -n 's/^ *Machine: *//p')
-            [[ "$addon_machine" == *'${{ matrix.elf_machine }}'* ]] || {
-              echo "::error::$addon is $addon_machine, not ${{ matrix.elf_machine }}"
+            [[ "$addon_machine" == *"$ELF_MACHINE"* ]] || {
+              echo "::error::$addon is $addon_machine, not $ELF_MACHINE"
               exit 1
             }
             printf -- '  - %s\n' "${addon#"$unpack"/node_modules/}" >> "$GITHUB_STEP_SUMMARY"
@@ -173,11 +181,102 @@ jobs:
           set -euo pipefail
           sha256sum "$ARTIFACT" | tee "${ARTIFACT}.sha256"
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v5.0.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: evoqa-e2e-runner-${{ matrix.name }}${{ github.ref_type == 'tag' && format('-{0}', github.ref_name) || '' }}
           path: |
             ${{ env.ARTIFACT }}
             ${{ env.ARTIFACT }}.sha256
+            ${{ env.ARTIFACT }}.manifest
           if-no-files-found: error
           retention-days: 14
+
+  # Artifacts expire; the tag is what gets quoted, so the files are attached there
+  # too. `merge-multiple` flattens, which is safe only because every file name
+  # carries its architecture. Dispatch runs have nothing to publish.
+  release:
+    name: publish release
+    needs: build
+    if: ${{ github.ref_type == 'tag' && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      # Qualified by tag: an artifact from an earlier tag is still inside its
+      # retention window and holds files with the same names.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: evoqa-e2e-runner-*-${{ github.ref_name }}
+          merge-multiple: true
+          path: out
+
+      - name: Attach the binaries to the tag
+        shell: bash
+        working-directory: out
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=()
+          for manifest in *.manifest; do
+            file=${manifest%.manifest}
+            test -f "$file" || { echo "::error::$file was not uploaded"; exit 1; }
+            files+=("$file")
+          done
+          test "${#files[@]}" -gt 0 || {
+            echo "::error::the build published no single-file artifact"
+            exit 1
+          }
+          # Recomputed here, so the digest on the release is not just what the build
+          # machine said about a file that may have been truncated in transit.
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          for file in "${files[@]}"; do
+            recorded=$(cut -d' ' -f1 "$file.sha256")
+            actual=$(awk -v n="$file" '$2 == n { print $1 }' SHA256SUMS.txt)
+            test "$recorded" = "$actual" || {
+              echo "::error::$file does not match the digest the build step recorded"
+              exit 1
+            }
+          done
+          {
+            # shellcheck disable=SC2016
+            printf 'Self-contained runner per architecture: an sh header, then a tarball of Node, the runner and the smoke case. Needs no registry, no Node install and no repository checkout; it unpacks once under $EVOQA_HOME (default ~/.cache/evoqa/e2e-runner) on first run.\n\n'
+            # shellcheck disable=SC2016
+            printf '```sh\nchmod +x %s\n./%s                 # embedded app\n./%s http://host/   # against a deployed app\n```\n\n' "${files[0]}" "${files[0]}" "${files[0]}"
+            # shellcheck disable=SC2016
+            printf 'Each file was built on its own architecture and run from `env -i PATH=/usr/bin:/bin` in CI, with the case counts asserted.\n\n'
+            for manifest in "${files[@]}"; do
+              printf '## %s\n\n' "$manifest"
+              # Only the fingerprint lines are notes material; the installer output
+              # that reached the same stream is dropped.
+              grep -e '^built ' -e '^- ' "$manifest.manifest" \
+                | sed -e 's|^built [^ ]*/\([^ ]*\) (\(.*\))$|- file: \1, \2|'
+              printf -- '- sha256: %s\n\n' "$(cut -d' ' -f1 "$manifest.sha256")"
+            done
+          } > notes.md
+          if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --prerelease \
+              --title "single-file runner $GITHUB_REF_NAME" --notes-file notes.md
+          fi
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
+            "${files[@]}" SHA256SUMS.txt
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
+          # Being uploaded is not being delivered: assert the tag page lists them.
+          listed=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --json assets --jq '.assets[].name' | sort)
+          for file in "${files[@]}"; do
+            grep -qx "$file" <<< "$listed" || {
+              echo "::error::$file is not attached to the release"
+              exit 1
+            }
+          done
+          {
+            printf '## release %s\n\n' "$GITHUB_REF_NAME"
+            printf -- '- %s\n' "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$GITHUB_REF_NAME"
+            while IFS= read -r name; do
+              printf -- '- %s\n' "$name"
+            done <<< "$listed"
+          } >> "$GITHUB_STEP_SUMMARY"

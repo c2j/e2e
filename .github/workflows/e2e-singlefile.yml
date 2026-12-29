@@ -94,7 +94,10 @@ jobs:
           if [[ "$BUNDLE_BROWSERS" == 'true' ]]; then
             export BROWSERS_DIR="$HOME/.cache/e2e/browsers"
           fi
-          # The fingerprint line becomes the release notes, so it is kept beside the file.
+          # The fingerprint line becomes the release notes, so it is kept beside the
+          # file. The directory has to exist before `tee` opens it; the builder only
+          # creates it when it writes the artifact, which is later.
+          mkdir -p "$(dirname "$ARTIFACT")"
           sh .github/e2e-singlefile/build-singlefile-runner.sh "$ARTIFACT" | tee "$ARTIFACT.manifest"
 
       # Reading the payload back is the only way to know the file matches its name:

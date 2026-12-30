@@ -94,7 +94,10 @@ jobs:
           if [[ "$BUNDLE_BROWSERS" == 'true' ]]; then
             export BROWSERS_DIR="$HOME/.cache/e2e/browsers"
           fi
-          # The fingerprint line becomes the release notes, so it is kept beside the file.
+          # The fingerprint line becomes the release notes, so it is kept beside the
+          # file. The directory has to exist before `tee` opens it; the builder only
+          # creates it when it writes the artifact, which is later.
+          mkdir -p "$(dirname "$ARTIFACT")"
           sh .github/e2e-singlefile/build-singlefile-runner.sh "$ARTIFACT" | tee "$ARTIFACT.manifest"
 
       # Reading the payload back is the only way to know the file matches its name:
@@ -108,6 +111,7 @@ jobs:
           tail -c +"$((10#$offset))" "$ARTIFACT" | tar xz -C "$unpack" node node_modules
           node_machine=$(readelf -h "$unpack/node" | sed -n 's/^ *Machine: *//p')
           node_glibc=$(objdump -T "$unpack/node" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -V | tail -1)
+          node_glibc=${node_glibc#GLIBC_}
           addons=$(find "$unpack/node_modules" -name '*.node')
           # The engine installs the browser it pins, and that manifest comes from the
           # repository, so a drifted `web-version` leaves the run downloading from the
